@@ -43,12 +43,12 @@
 </head>
 <body>
   <div id="overlay">
-    <h1>ZOMBIE COASTER VR – DELHI <span style="font-size:12px;color:#fff">Version 4</span></h1>
+    <h1>ZOMBIE COASTER VR – DELHI <span style="font-size:12px;color:#fff">Version 5</span></h1>
     <div id="status">Lädt …</div>
-    <div><b>Quest:</b> „ENTER VR“. Trigger = schiessen · A/X = nachladen · Grip = ausweichen (links/rechts) ·
-      Kopf wegducken geht auch! Start: auf eine Waffe schiessen.</div>
+    <div><b>Quest:</b> „ENTER VR“. Trigger = schiessen · A/X = nachladen · B/Y = Bazooka (im Bosskampf) ·
+      Grip = ausweichen · Kopf wegducken geht auch! Start: auf eine Waffe schiessen.</div>
     <div><b>PC:</b> Linksklick = schiessen, Rechtsklick ziehen/Pfeiltasten = umschauen, R = nachladen,
-      Q/E = ausweichen, B = Bazooka kaufen, 1/2/3 = Waffe wählen (nur im Menü).</div>
+      Q/E = ausweichen, B = Bazooka kaufen/nehmen, Enter = Boss starten, 1/2/3 = Waffe (nur im Menü).</div>
     <div id="err"></div>
   </div>
 
@@ -82,8 +82,10 @@ const CFG = {
   invulnTime: 0.7,
   dodgeDistance: 0.8,
   dodgeCooldown: 1.1,
-  bazookaPrice: 3000,
-  bazookaPriceStep: 2000,
+  bazookaPrice: 2000,      // Preis pro Bazooka-Schuss (im Laden vor dem Boss)
+  flyerIntervalLift: 0.55, // fliegende Monster auf dem Lifthügel (Sekunden zwischen zwei)
+  flyerIntervalRide: 2.0,  // fliegende Monster auf dem Rest der Strecke
+  maxFlyers: 14,
 };
 
 const WEAPONS = {
@@ -109,11 +111,13 @@ const BAZOOKA = { speed: 38, size: 3.0, color: 0xff6a1a, radius: 6 };
 // Curry-Monster
 const ZTYPES = {
   dal:      { name: 'Dal', hp: 1, points: 100, scale: 1.0, speed: 0.8, wide: 1.0, color: 0xe8b52a, dark: 0xb07a12,
-              goo: [0xe8b52a, 0xffd25a, 0xb07a12], attack: 'blob', attackChance: 0.4, cooldown: 5 },
-  palak:    { name: 'Palak-Panzer', hp: 5, points: 300, scale: 1.3, speed: 0.55, wide: 1.3, color: 0x4f8a2b, dark: 0x2f5a1b,
-              goo: [0x4f8a2b, 0x7ab84a, 0xf4f0e0], attack: 'pot', attackChance: 1, cooldown: 6, potHelmet: true, paneer: true },
+              goo: [0xe8b52a, 0xffd25a, 0xb07a12], attack: 'blob', attackChance: 0.15, cooldown: 6 },
+  flyer:    { name: 'Teppich-Flieger', hp: 1, points: 150, scale: 0.85, speed: 0, wide: 1.0, color: 0xffc83a, dark: 0xc08a1a,
+              goo: [0xffc83a, 0xffe07a, 0xff8a1a], attack: null, attackChance: 0, cooldown: 99 },
+  palak:    { name: 'Palak-Panzer', hp: 4, points: 300, scale: 1.3, speed: 0.55, wide: 1.3, color: 0x4f8a2b, dark: 0x2f5a1b,
+              goo: [0x4f8a2b, 0x7ab84a, 0xf4f0e0], attack: 'pot', attackChance: 0.8, cooldown: 7, potHelmet: true, paneer: true },
   vindaloo: { name: 'Vindaloo-Spucker', hp: 1.5, points: 200, scale: 0.95, speed: 0.9, wide: 1.0, color: 0xc8341a, dark: 0x8a1a0a,
-              goo: [0xc8341a, 0xff5a2a, 0xff9a1a], attack: 'chili', attackChance: 1, cooldown: 3.5, chiliHorns: true },
+              goo: [0xc8341a, 0xff5a2a, 0xff9a1a], attack: 'chili', attackChance: 0.7, cooldown: 4.5, chiliHorns: true },
 };
 
 // Gegnerische Geschosse (abschiessen oder ausweichen)
@@ -127,8 +131,8 @@ const THREATS = {
 // Level & Bosse
 const LEVELS = [
   {
-    name: 'Smog-Sonnenuntergang', intro: 'Dal-Monster werfen Curry – abschiessen oder ausweichen!',
-    zombies: 44, palak: 0.12, vindaloo: 0.12,
+    name: 'Smog-Sonnenuntergang', intro: 'Auf dem Lifthügel kommen Teppich-Flieger. Punkte sammeln für die Bazooka!',
+    zombies: 70, palak: 0.07, vindaloo: 0.07,
     look: { fog: 0xc08a68, near: 40, far: 230, skyTop: 0x3a3a6a, skyHorizon: 0xf0a060, sun: 0xffa050, sunPos: [-380, 60, -120],
             dir: 0xffb070, dirI: 1.8, hemiTop: 0xffd0a0, hemiBottom: 0x4a3a2a, hemiI: 1.0, stars: false },
     boss: { name: 'Dal-Makhani-Monster', hp: 450, scale: 3.0, color: 0xc98a2a, dark: 0x8a5a12, belly: true,
@@ -137,7 +141,7 @@ const LEVELS = [
   },
   {
     name: 'Nacht im Basar', intro: 'Palak-Panzer werfen Kochtöpfe (2 Schaden, 3 Treffer nötig)!',
-    zombies: 54, palak: 0.22, vindaloo: 0.2,
+    zombies: 85, palak: 0.13, vindaloo: 0.13,
     look: { fog: 0x1a1d30, near: 30, far: 170, skyTop: 0x05060f, skyHorizon: 0x2a2a55, sun: 0xfff3c4, sunPos: [-200, 160, -300],
             dir: 0x9ab0ff, dirI: 1.0, hemiTop: 0x7080b0, hemiBottom: 0x201a20, hemiI: 0.85, stars: true },
     boss: { name: 'Palak-Paneer-Panzer', hp: 800, scale: 3.4, color: 0x4f8a2b, dark: 0x2f5a1b, potHelmet: true, paneer: true,
@@ -147,7 +151,7 @@ const LEVELS = [
   },
   {
     name: 'Holi-Chaos', intro: 'Die Horde ist riesig. Der Vindaloo-König schiesst Chili-Raketen!',
-    zombies: 64, palak: 0.3, vindaloo: 0.28,
+    zombies: 100, palak: 0.18, vindaloo: 0.18,
     look: { fog: 0xd890b8, near: 45, far: 240, skyTop: 0x6aa0e0, skyHorizon: 0xf0b0d0, sun: 0xffffff, sunPos: [150, 300, -200],
             dir: 0xfff0e0, dirI: 2.0, hemiTop: 0xffc8e0, hemiBottom: 0x5a4040, hemiI: 1.2, stars: false },
     boss: { name: 'Vindaloo-König', hp: 1300, scale: 3.9, color: 0xb0200f, dark: 0x6a0a05, crown: true, chiliHorns: true, cape: true,
@@ -158,36 +162,36 @@ const LEVELS = [
 ];
 const HOLI = [0xff3db0, 0x3dd0ff, 0xffe03d, 0x7d3dff, 0x3dff8a];
 
-// Achterbahn-Skript: Lift, Drop, Steilkurven, Kamelbuckel, Looping, Fassrolle, Helix
+// Achterbahn-Skript: Lift, Drop, Steilkurven, Kamelbuckel, Looping, Helix
 const TRACK_START = { pos: [0, 3, -60], dir: [1, 0, 0], approach: 45 };
 const TRACK_SCRIPT = [
   { t: 'straight', len: 25, tag: 'station' },
-  { t: 'turn', deg: -90, r: 22, bank: 35 },
+  { t: 'turn', deg: -90, r: 22, bank: 30 },
   { t: 'pitch', deg: 35, len: 12, tag: 'lift' },
   { t: 'straight', len: 48, tag: 'lift' },
   { t: 'pitch', deg: -35, len: 12, tag: 'lift' },
   { t: 'straight', len: 4 },
-  { t: 'pitch', deg: -65, len: 14 },
+  { t: 'pitch', deg: -55, len: 14 },
   { t: 'straight', len: 14 },
-  { t: 'pitch', deg: 65, len: 24 },
-  { t: 'turn', deg: -180, r: 16, bank: 70 },
-  { t: 'pitch', deg: 30, len: 12 },
+  { t: 'pitch', deg: 55, len: 24 },
+  { t: 'turn', deg: -180, r: 16, bank: 50 },
+  { t: 'pitch', deg: 25, len: 12 },
   { t: 'straight', len: 5 },
-  { t: 'pitch', deg: -60, len: 26 },
-  { t: 'pitch', deg: 30, len: 12 },
+  { t: 'pitch', deg: -50, len: 26 },
+  { t: 'pitch', deg: 25, len: 12 },
   { t: 'loop', r: 11, shift: 5 },
   { t: 'straight', len: 6 },
-  { t: 'turn', deg: 120, r: 15, bank: 65 },
-  { t: 'pitch', deg: 22, len: 10 },
+  { t: 'turn', deg: 120, r: 15, bank: 45 },
+  { t: 'pitch', deg: 18, len: 10 },
   { t: 'straight', len: 8 },
-  { t: 'pitch', deg: -22, len: 10 },
-  { t: 'roll', len: 30 },
-  { t: 'pitch', deg: -40, len: 14 },
-  { t: 'pitch', deg: 40, len: 14 },
-  { t: 'turn', deg: -200, r: 14, bank: 65 },
-  { t: 'pitch', deg: 20, len: 8 },
-  { t: 'pitch', deg: -20, len: 8 },
-  { t: 'turn', deg: 110, r: 16, bank: 55 },
+  { t: 'pitch', deg: -18, len: 10 },
+  { t: 'straight', len: 30 },
+  { t: 'pitch', deg: -30, len: 14 },
+  { t: 'pitch', deg: 30, len: 14 },
+  { t: 'turn', deg: -200, r: 14, bank: 45 },
+  { t: 'pitch', deg: 15, len: 8 },
+  { t: 'pitch', deg: -15, len: 8 },
+  { t: 'turn', deg: 110, r: 16, bank: 40 },
   { t: 'straight', len: 6 },
 ];
 
@@ -210,9 +214,9 @@ const torches = [];
 const kites = [];
 const menuModels = [];
 let weaponTargets = [];
-let restartTarget = null, shopTarget = null;
+let restartTarget = null, shopTarget = null, startTarget = null;
 let activeTargets = [];
-let menuGroup, restartGroup, shopGroup, shopLabel;
+let menuGroup, restartGroup, shopGroup, shopLabel, startGroup;
 let potBodies, potRims, potCurry;
 const track = { N: 0, length: 0, frames: [], speeds: null };
 const hud = { ctx: null, tex: null, dirty: true, timer: 0 };
@@ -228,7 +232,7 @@ const game = {
   phase: 'menu', level: 0, hearts: CFG.maxHearts, score: 0,
   kills: 0, headshots: 0, shots: 0, hits: 0, dodges: 0,
   weapon: 'pistol', phaseTimer: 0, hurtFlash: 0, invuln: 0, time: 0,
-  bazookaReady: false, bazookaPrice: CFG.bazookaPrice, liftTick: 0,
+  bazookaReady: false, bazookas: 0, liftTick: 0, flyerTimer: 0,
 };
 const ride = { u: 0, speed: 0 };
 const cartVelocity = new THREE.Vector3();
@@ -462,7 +466,7 @@ function speedProfile(pts) {
       const dy = pts[i - 1].p[1] - pts[i].p[1];
       cur = Math.sqrt(Math.max(36, cur * cur + 2 * g * dy - 2 * 0.03 * g * DS));
     }
-    v[i] = Math.min(cur, 23);
+    v[i] = Math.min(cur, 19);
   }
   return v;
 }
@@ -1103,8 +1107,8 @@ function drawHUD() {
   const gl = guns.find(g => g.hand === 'left' && g !== desktopGun), gr = guns.find(g => g.hand === 'right' && g !== desktopGun);
   c.font = 'bold 30px sans-serif';
   c.fillStyle = '#ffd34a';
-  const wtxt = game.bazookaReady ? 'BAZOOKA BEREIT (rechts)!' :
-    `${WEAPONS[game.weapon].short}  L ${gl ? ammoText(gl) : '-'}  R ${gr ? ammoText(gr) : ammoText(desktopGun)}`;
+  const wtxt = game.bazookaReady ? `BAZOOKA IN DER HAND (${game.bazookas})` :
+    `${WEAPONS[game.weapon].short}  L ${gl ? ammoText(gl) : '-'}  R ${gr ? ammoText(gr) : ammoText(desktopGun)}  Baz ${game.bazookas}`;
   c.fillText(wtxt, 256, 162, 480);
   for (let i = 0; i < CFG.maxHearts; i++) drawHeart(c, 256 - (CFG.maxHearts - 1) * 30 + i * 60, 214, 19, i < game.hearts);
   hud.tex.needsUpdate = true;
@@ -1202,39 +1206,56 @@ function createMenu() {
   restartTarget = { obj: restartGroup, radius: 0.75, action: () => fadeThen(resetToMenu) };
 }
 
-// Bazooka-Laden im Bosskampf (rechts im Wagen)
+// Bazooka-Laden am Bahnhof VOR dem Bosskampf + Knopf "Boss-Kampf starten"
 function createShop() {
   shopGroup = new THREE.Group();
-  shopGroup.position.set(1.15, 1.35, -1.5);
-  shopGroup.rotation.y = -0.6;
-  const box = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.32, 0.08), lambert(0x8a1a0a, 0x3a0a00));
-  shopGroup.add(box);
+  shopGroup.position.set(-0.85, 1.25, -2.9);
+  shopGroup.rotation.y = 0.25;
+  shopGroup.add(new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.5, 0.1), lambert(0x8a1a0a, 0x3a0a00)));
   const tube = createBazookaModel();
-  tube.scale.setScalar(0.9);
-  tube.position.set(0, 0.3, 0);
+  tube.scale.setScalar(1.4);
+  tube.position.set(0, 0.45, 0);
   tube.rotation.y = Math.PI / 2;
   shopGroup.add(tube);
-  shopLabel = makeLabelCanvas(0.72, 0.28);
-  shopLabel.mesh.position.z = 0.05;
+  shopLabel = makeLabelCanvas(1.2, 0.46);
+  shopLabel.mesh.position.z = 0.06;
   shopGroup.add(shopLabel.mesh);
   cart.add(shopGroup);
-  shopTarget = { obj: shopGroup, radius: 0.45, persistent: true, action: buyBazooka };
+  shopTarget = { obj: shopGroup, radius: 0.55, persistent: true, action: buyBazooka };
   shopGroup.visible = false;
+
+  startGroup = new THREE.Group();
+  startGroup.position.set(0.85, 1.25, -2.9);
+  startGroup.rotation.y = -0.25;
+  startGroup.add(new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.5, 0.1), lambert(0x2a7a1a, 0x0a3a00)));
+  const sl = makeLabel('BOSS-KAMPF', 'hier draufschiessen = starten', '#7aff4a', 1.2, 0.46);
+  sl.position.z = 0.06;
+  startGroup.add(sl);
+  cart.add(startGroup);
+  startTarget = { obj: startGroup, radius: 0.6, action: startBossFight };
+  startGroup.visible = false;
 }
 function refreshShop() {
-  const can = game.score >= game.bazookaPrice;
-  drawLabel(shopLabel, `BAZOOKA ${game.bazookaPrice} P`, game.bazookaReady ? 'geladen – rechter Trigger!' : (can ? 'draufschiessen = kaufen' : 'zu wenig Punkte'),
-    can ? '#7aff4a' : '#ff6a5a');
+  const can = game.score >= CFG.bazookaPrice;
+  drawLabel(shopLabel, `BAZOOKA ${CFG.bazookaPrice} P`,
+    `du hast ${game.bazookas} · ${can ? 'draufschiessen = kaufen' : 'zu wenig Punkte'}`, can ? '#ffd34a' : '#ff6a5a');
 }
 function buyBazooka() {
-  if (game.phase !== 'boss' || game.bazookaReady) return;
-  if (game.score < game.bazookaPrice) { playBuzz(); refreshShop(); return; }
-  game.score -= game.bazookaPrice;
-  game.bazookaPrice += CFG.bazookaPriceStep;
-  game.bazookaReady = true;
+  if (game.phase !== 'shop') return;
+  if (game.score < CFG.bazookaPrice) { playBuzz(); refreshShop(); return; }
+  game.score -= CFG.bazookaPrice;
+  game.bazookas++;
   playKaching();
-  showWeaponModels();
   refreshShop();
+  updateHUD();
+}
+// B/Y-Taste im Bosskampf: Bazooka in die rechte Hand nehmen / wieder weglegen
+function toggleBazooka() {
+  if (game.phase !== 'boss') return;
+  if (!game.bazookaReady && game.bazookas <= 0) { playBuzz(); return; }
+  game.bazookaReady = !game.bazookaReady;
+  playSelect();
+  showWeaponModels();
   updateHUD();
 }
 
@@ -1340,7 +1361,7 @@ function makeGun(hand) {
   for (const k of WEAPON_ORDER) ammo[k] = WEAPONS[k].mag;
   return { hand, pan: hand === 'left' ? -0.5 : 0.5, pressed: false, cooldown: 0, spin: 0, ammo, reloadLeft: 0,
            inputSource: null, models: {}, bazooka: null, holder: null, active: false, whine: null, soundToggle: false,
-           getMuzzle: null, btnPrev: false, dryTimer: 0 };
+           getMuzzle: null, btnPrev: false, btnPrevB: false, dryTimer: 0 };
 }
 
 function gunUsesWeapon(gun) {
@@ -1436,7 +1457,7 @@ function startReload(gun) {
 
 function triggerDown(gun) {
   gun.pressed = true;
-  if (game.bazookaReady && gun.hand === 'right' && (game.phase === 'boss')) { fireBazooka(gun); return; }
+  if (game.bazookaReady && gun.hand === 'right' && game.phase === 'boss') { fireBazooka(gun); return; }
   const w = WEAPONS[game.weapon];
   if (!gunUsesWeapon(gun)) return;
   if (gun.reloadLeft > 0 || gun.ammo[game.weapon] <= 0) { playDryFire(gun.pan); startReload(gun); return; }
@@ -1466,12 +1487,12 @@ function fire(gun) {
 function fireBazooka(gun) {
   gun.getMuzzle(_o, _d);
   shoot(_o, _d, { speed: BAZOOKA.speed, life: 4, damage: 0, size: BAZOOKA.size }, BAZOOKA.color, true);
+  game.bazookas = Math.max(0, game.bazookas - 1);
   game.bazookaReady = false;
   gun.pressed = false;
   playBazookaLaunch();
   pulse(gun.inputSource, 1.0, 300);
   showWeaponModels();
-  refreshShop();
   updateHUD();
 }
 
@@ -1491,12 +1512,14 @@ function updateGuns(dt) {
         updateHUD();
       }
     }
-    // A/X-Taste = nachladen
+    // A/X-Taste = nachladen, B/Y-Taste = Bazooka nehmen/weglegen
     const gp = gun.inputSource && gun.inputSource.gamepad;
     if (gp && gp.buttons) {
-      const pressed = !!((gp.buttons[4] && gp.buttons[4].pressed) || (gp.buttons[5] && gp.buttons[5].pressed));
-      if (pressed && !gun.btnPrev) startReload(gun);
-      gun.btnPrev = pressed;
+      const a = !!(gp.buttons[4] && gp.buttons[4].pressed);
+      const b = !!(gp.buttons[5] && gp.buttons[5].pressed);
+      if (a && !gun.btnPrev) startReload(gun);
+      if (b && !gun.btnPrevB) toggleBazooka();
+      gun.btnPrev = a; gun.btnPrevB = b;
     }
     // Dauerfeuer für MG/Gatling
     const canFire = active && gunUsesWeapon(gun) && !(game.bazookaReady && gun.hand === 'right' && game.phase === 'boss');
@@ -1638,7 +1661,7 @@ function projectileHits(p) {
   return false;
 }
 
-function isAlive(z) { return z.state === 'walking' || (z.state === 'rising' && z.timer > 0.15); }
+function isAlive(z) { return z.state === 'walking' || z.state === 'flying' || (z.state === 'rising' && z.timer > 0.15); }
 
 function explodeRocket(pos) {
   const P = pos.clone();
@@ -1857,7 +1880,7 @@ function spawnZombies(level) {
   for (let i = 60; i < track.N - 100; i += 4) {
     const f = track.frames[i];
     if (f.tag === 'loop' || f.tag === 'roll' || f.tag === 'lift' || f.tag === 'return') continue;
-    if (f.pos.y > 14 || f.up.y < 0.6) continue;
+    if (f.pos.y > 18 || f.up.y < 0.6) continue;
     candidates.push(i);
   }
   if (!candidates.length) for (let i = 60; i < track.N - 100; i += 4) candidates.push(i);   // Sicherheitsnetz
@@ -1878,7 +1901,7 @@ function spawnZombies(level) {
     const f = track.frames[i];
     _v1.set(f.right.x, 0, f.right.z).normalize();
     const side = Math.random() < 0.5 ? -1 : 1;
-    const home = new THREE.Vector3(f.pos.x, 0, f.pos.z).addScaledVector(_v1, side * rand(6, 12));
+    const home = new THREE.Vector3(f.pos.x, 0, f.pos.z).addScaledVector(_v1, side * rand(5.5, 10));
     if (distToTrack2D(home.x, home.z) < 5) continue;
     addOne(home, new THREE.Vector3(f.pos.x, 0, f.pos.z));
     if (Math.random() < 0.25) {
@@ -1889,6 +1912,65 @@ function spawnZombies(level) {
   potBodies.count = potRims.count = potCurry.count = marks;
   for (const m of [potBodies, potRims, potCurry]) m.instanceMatrix.needsUpdate = true;
   if (potCurry.instanceColor) potCurry.instanceColor.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------------
+// FLIEGENDE TEPPICH-MONSTER (v. a. auf dem Lifthügel – leichte Punkte)
+// ---------------------------------------------------------------------
+const CARPET_GEO = new THREE.BoxGeometry(1.5, 0.06, 1.0);
+const TASSEL_GEO = new THREE.BoxGeometry(0.06, 0.03, 0.18);
+const CARPET_COLORS = [0xc81a3a, 0x1a4ac8, 0x8a1ac8, 0x1a9a6a];
+
+function countFlyers() { let n = 0; for (const z of zombies) if (z.type === 'flyer' && z.state === 'flying') n++; return n; }
+
+function spawnFlyer() {
+  if (countFlyers() >= CFG.maxFlyers) return;
+  const T = ZTYPES.flyer;
+  const model = buildCurryModel({ color: T.color, dark: T.dark, scale: T.scale, wide: 1 });
+  const carpet = new THREE.Mesh(CARPET_GEO, lambert(pick(CARPET_COLORS)));
+  carpet.position.y = 0.03;
+  for (const sx of [-0.78, 0.78]) for (const sz of [-0.4, 0, 0.4]) {
+    const t = new THREE.Mesh(TASSEL_GEO, lambert(0xffd21a)); t.position.set(sx, 0.02, sz); t.rotation.y = Math.PI / 2; carpet.add(t);
+  }
+  model.body.add(carpet);
+  const side = Math.random() < 0.5 ? -1 : 1;
+  const z = Object.assign(model, {
+    type: 'flyer', T, hp: T.hp, points: T.points, scale: T.scale, wide: 1,
+    state: 'flying', timer: 0, phase: Math.random() * 10, tilt: 0, speed: 0, carpet,
+    headVel: new THREE.Vector3(), headshot: false, attacker: false, burst: 0, groanTimer: rand(1, 3), steamTimer: 1,
+    lead: rand(14, 26), side: side * rand(4, 10), alt: rand(-1.5, 4), flySpeed: rand(6, 9),
+  });
+  // Start weit draussen, dann heranschweben
+  _v1.set(-cartFlatForward.z, 0, cartFlatForward.x);
+  model.group.position.copy(cart.position).addScaledVector(cartFlatForward, z.lead + 15).addScaledVector(_v1, side * 22);
+  model.group.position.y = Math.max(3, cart.position.y + z.alt + 6);
+  scene.add(model.group);
+  zombies.push(z);
+}
+
+function removeFlyers() {
+  for (let i = zombies.length - 1; i >= 0; i--) {
+    if (zombies[i].type === 'flyer') { scene.remove(zombies[i].group); zombies.splice(i, 1); }
+  }
+}
+
+function updateFlyer(z, dt) {
+  const g = z.group, cp = cart.position;
+  z.timer += dt;
+  z.lead -= dt * 1.2;                                     // langsam am Wagen vorbeiziehen
+  _v1.set(-cartFlatForward.z, 0, cartFlatForward.x);
+  _v2.copy(cp).addScaledVector(cartFlatForward, z.lead).addScaledVector(_v1, z.side);
+  _v2.y = Math.max(2.5, cp.y + z.alt + Math.sin(z.timer * 2 + z.phase) * 1.2);
+  _v3.subVectors(_v2, g.position);
+  const d = _v3.length();
+  if (d > 0.01) g.position.addScaledVector(_v3.normalize(), Math.min(d, z.flySpeed * dt));
+  g.lookAt(cp.x, g.position.y, cp.z);
+  z.carpet.rotation.z = Math.sin(z.timer * 3 + z.phase) * 0.15;
+  z.carpet.rotation.x = Math.sin(z.timer * 2.2 + z.phase) * 0.1;
+  z.armL.rotation.x = -1.2 + Math.sin(z.timer * 9 + z.phase) * 0.5;
+  z.armR.rotation.x = -1.2 - Math.sin(z.timer * 9 + z.phase) * 0.5;
+  z.head.rotation.z = Math.sin(z.timer * 4) * 0.3;
+  if (z.timer > 16 || g.position.distanceTo(cp) > 80) { z.state = 'gone'; g.visible = false; }
 }
 
 function easeOutBack(x) { const c1 = 1.9, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); }
@@ -1926,6 +2008,9 @@ function updateZombies(dt) {
     const g = z.group;
     const dist = Math.hypot(g.position.x - cp.x, g.position.z - cp.z);
     switch (z.state) {
+      case 'flying':
+        updateFlyer(z, dt);
+        break;
       case 'buried':
         if (game.phase === 'ride' && dist < CFG.zombieTrigger) riseZombie(z, dist);
         break;
@@ -1980,11 +2065,17 @@ function updateZombies(dt) {
           z.head.position.addScaledVector(z.headVel, dt);
           z.head.rotation.x += dt * 12; z.head.rotation.y += dt * 7;
         }
-        if (z.timer > 0.9) z.body.position.y -= dt * 1.5;
+        if (z.type === 'flyer') { g.position.y = Math.max(0, g.position.y - dt * (3 + z.timer * 6)); }
+        else if (z.timer > 0.9) z.body.position.y -= dt * 1.5;
         if (z.timer > 2.0) { z.state = 'gone'; g.visible = false; }
         break;
       }
     }
+  }
+  // verschwundene Flieger endgültig entfernen
+  for (let i = zombies.length - 1; i >= 0; i--) {
+    const z = zombies[i];
+    if (z.type === 'flyer' && z.state === 'gone') { scene.remove(z.group); zombies.splice(i, 1); }
   }
 }
 
@@ -1999,7 +2090,6 @@ function damageZombie(z, dmg, head, point) {
   const colors = game.level === 2 ? z.T.goo.concat(HOLI) : z.T.goo;
   spawnParticles(point, head ? 24 : 16, colors, 4.5, 3);
   playSplat(head);
-  if (shopGroup.visible) refreshShop();
   updateHUD();
 }
 
@@ -2048,7 +2138,6 @@ function damageThreat(s, dmg) {
   if (s.hp > 0) { spawnParticles(s.mesh.position, 3, [0xffffff, 0xffd34a], 2, 1, 0.04, 0.08); playClank(); return; }
   game.score += s.T.points;
   destroyThreat(s, true);
-  if (shopGroup.visible) refreshShop();
   updateHUD();
 }
 
@@ -2264,9 +2353,9 @@ function setPhase(p) {
   game.phaseTimer = 0;
   menuGroup.visible = p === 'menu' || p === 'select';
   restartGroup.visible = p === 'gameover' || p === 'victory';
-  shopGroup.visible = p === 'boss';
-  activeTargets = menuGroup.visible ? weaponTargets.slice() : (restartGroup.visible ? [restartTarget] : (p === 'boss' ? [shopTarget] : []));
-  if (p === 'boss') refreshShop();
+  shopGroup.visible = startGroup.visible = p === 'shop';
+  activeTargets = menuGroup.visible ? weaponTargets.slice() : (restartGroup.visible ? [restartTarget] : (p === 'shop' ? [shopTarget, startTarget] : []));
+  if (p === 'shop') refreshShop();
   if (p !== 'boss' && game.bazookaReady) { game.bazookaReady = false; showWeaponModels(); }
   updateHUD();
 }
@@ -2275,13 +2364,13 @@ function resetToMenu() {
   removeZombies(); removeBoss(); clearThreats();
   proj.list.length = 0; parts.list.length = 0;
   Object.assign(game, { level: 0, hearts: CFG.maxHearts, score: 0, kills: 0, headshots: 0, shots: 0, hits: 0, dodges: 0,
-                        hurtFlash: 0, invuln: 0, bazookaReady: false, bazookaPrice: CFG.bazookaPrice });
+                        hurtFlash: 0, invuln: 0, bazookaReady: false, bazookas: 0 });
   ride.u = 0; ride.speed = 0;
   applyLevelLook(0);
   placeCart(0);
   setPhase('menu');
-  showInfo('ZOMBIE COASTER DELHI', ['Schiess auf eine Waffe, um zu starten!', 'A/X = nachladen · Grip = ausweichen · Kopf ducken!',
-    'Achtung: Loopings & Fassrollen. Bei Übelkeit Pause!']);
+  showInfo('ZOMBIE COASTER DELHI', ['Schiess auf eine Waffe, um zu starten!', 'A/X = nachladen · Grip = ausweichen · B/Y = Bazooka',
+    'Achtung: Looping & Steilkurven. Bei Übelkeit Pause!']);
 }
 
 function chooseWeapon(key) {
@@ -2302,10 +2391,20 @@ function startLevel(i) {
 }
 
 function arriveAtStation() {
+  removeFlyers();
+  clearThreats();
+  setPhase('shop');
+  const def = LEVELS[game.level].boss;
+  showInfo('BAZOOKA-LADEN', [`Gleich kommt: ${def.name}`, `1 Bazooka-Schuss = ${CFG.bazookaPrice} Punkte (links draufschiessen)`,
+    'Bereit? Auf BOSS-KAMPF schiessen. Im Kampf: B/Y = Bazooka']);
+}
+
+function startBossFight() {
   setPhase('boss');
   const def = LEVELS[game.level].boss;
   spawnBoss(def);
-  showInfo(`BOSS: ${def.name.toUpperCase()}`, ['Links vorne aus dem Riesentopf!', `Bazooka rechts im Wagen: ${game.bazookaPrice} Punkte`], 4, '#ff5a5a');
+  showInfo(`BOSS: ${def.name.toUpperCase()}`, ['Links vorne aus dem Riesentopf!',
+    game.bazookas ? `B/Y = Bazooka nehmen (${game.bazookas} Schuss)` : 'Schiess auch die Geschosse ab!'], 3.5, '#ff5a5a');
 }
 
 function levelCleared() {
@@ -2370,6 +2469,12 @@ function updateCart(dt) {
       game.liftTick -= dt;
       if (game.liftTick <= 0) { game.liftTick = 0.14; playClick(); }
     }
+    // Fliegende Monster: dicht auf dem Lifthügel, vereinzelt auf dem Rest
+    game.flyerTimer -= dt;
+    if (game.flyerTimer <= 0 && f.tag !== 'station' && f.tag !== 'return' && f.tag !== 'loop') {
+      spawnFlyer();
+      game.flyerTimer = f.tag === 'lift' ? CFG.flyerIntervalLift : CFG.flyerIntervalRide * rand(0.7, 1.3);
+    }
     if (ride.u >= 1 || remaining < 0.05) { ride.u = 0; ride.speed = 0; placeCart(0); arriveAtStation(); return; }
   } else if (game.phase === 'gameover') {
     ride.speed = Math.max(0, ride.speed - dt * 4);
@@ -2414,7 +2519,8 @@ function setupDesktopControls() {
     if (e.code === 'KeyR') startReload(desktopGun);
     if (e.code === 'KeyQ') startDodge(-1);
     if (e.code === 'KeyE') startDodge(1);
-    if (e.code === 'KeyB') buyBazooka();
+    if (e.code === 'KeyB') { if (game.phase === 'shop') buyBazooka(); else toggleBazooka(); }
+    if (e.code === 'Enter' && game.phase === 'shop') startBossFight();
   });
   window.addEventListener('keyup', (e) => { desktopLook.keys[e.code] = false; });
 }
@@ -2516,7 +2622,7 @@ document.addEventListener('click', ensureAudio);
 
 function updateWind() {
   if (!windGain) return;
-  windGain.gain.setTargetAtTime(Math.pow(ride.speed / 23, 2) * 0.3, audioCtx.currentTime, 0.15);
+  windGain.gain.setTargetAtTime(Math.pow(ride.speed / 19, 2) * 0.3, audioCtx.currentTime, 0.15);
 }
 
 function volumeForDistance(d) { return THREE.MathUtils.clamp(1 - d / 45, 0.05, 1); }
