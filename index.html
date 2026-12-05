@@ -1,0 +1,1251 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>Zombie Coaster VR</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
+    #overlay {
+      position: absolute; top: 12px; left: 12px; z-index: 10;
+      color: #c8ffb0; background: rgba(10, 20, 10, 0.7);
+      border: 1px solid #6cff3a; border-radius: 10px;
+      padding: 10px 14px; font-size: 14px; line-height: 1.45; max-width: 340px;
+      pointer-events: none;
+    }
+    #overlay h1 { margin: 0 0 4px; font-size: 18px; color: #9dff6a; letter-spacing: 1px; }
+    #score { font-weight: bold; color: #fff; }
+  </style>
+
+  <!-- Three.js als ES-Module über unpkg (keine Build-Tools nötig) -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="overlay">
+    <h1>ZOMBIE COASTER VR</h1>
+    <div id="score">Punkte: 0</div>
+    <div>Auf der Quest: <b>„ENTER VR“</b> drücken, mit den Triggern ballern (gedrückt halten = Dauerfeuer).</div>
+    <div>Am PC: Maus ziehen = umschauen, Klick oder Leertaste = schiessen.</div>
+  </div>
+
+<script type="module">
+// =====================================================================
+//  ZOMBIE COASTER VR
+//  Ein VR-Achterbahn-Zombie-Shooter für Meta Quest (WebXR) mit Three.js.
+//  Alles in einer Datei, keine externen Modelle oder Sounds:
+//  Geometrie wird aus Grundformen gebaut, Sounds werden per Web Audio API
+//  synthetisiert.
+//
+//  Aufbau des Codes:
+//    1. CONFIG            – alle wichtigen Stellschrauben
+//    2. Grundsetup        – Renderer, Szene, Kamera, Licht
+//    3. createTrack()     – Achterbahnstrecke, Schienen, Pfeiler
+//    4. createEnvironment – Boden, Bäume, Grabsteine, Mond, Sterne
+//    5. createCart()      – Wagen mit Überrollbügel, Kamera-Rig, HUD
+//    6. createControllers – Blaster an beiden Controllern
+//    7. spawnZombies()    – Zombies entlang der Strecke
+//    8. shoot()           – Projektile abfeuern
+//    9. update*()         – Spiel-Loop (Wagen, Projektile, Zombies, Partikel)
+//   10. Audio             – synthetisierte Sounds
+// =====================================================================
+
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------------------------------------------------------------------
+// 1. CONFIG – hier kannst du das Spiel bequem anpassen
+// ---------------------------------------------------------------------
+const CONFIG = {
+  // Wagen
+  cartSpeed: 9,            // Grundgeschwindigkeit in m/s
+  slopeSpeedFactor: 12,    // wie stark bergab beschleunigt / bergauf bremst
+  minSpeed: 6,
+  maxSpeed: 12,
+  bankFactor: 1.0,         // wie stark sich der Wagen in Kurven neigt
+  maxBank: 0.26,           // maximale Neigung in Radiant (~15°)
+
+  // Strecke
+  railHalfGauge: 0.55,     // halbe Spurweite der Schienen in m
+  trackSamples: 1200,      // Auflösung der Strecke
+
+  // Waffen
+  projectileSpeed: 55,     // m/s
+  projectileLife: 1.6,     // Sekunden
+  fireInterval: 0.14,      // Sekunden zwischen Schüssen
+  autoFire: true,          // Trigger gedrückt halten = Dauerfeuer
+  colorLeft: 0xff3df2,     // Farbe linker Blaster
+  colorRight: 0x31f6ff,    // Farbe rechter Blaster
+
+  // Zombies
+  zombieCount: 46,
+  zombieSideMin: 5,        // Abstand zur Strecke (min) in m
+  zombieSideMax: 10,       // Abstand zur Strecke (max) in m
+  zombieTriggerDistance: 32, // ab dieser Distanz ploppen Zombies auf
+  zombieResetDistance: 75,   // ab dieser Distanz werden Zombies neu vergraben
+  zombieWalkSpeed: 0.7,
+  zombieStopDistance: 3.2,   // so nah laufen sie an die Strecke heran
+  pointsBody: 100,
+  pointsHead: 250,
+};
+
+// Kontrollpunkte der geschlossenen Strecke (x, y = Höhe, z).
+// Sanfte Hügel zwischen 3 und 7 m, keine Loopings.
+const TRACK_POINTS = [
+  [0, 3, -60], [35, 4, -66], [70, 6.5, -52], [85, 4, -20], [78, 3, 12],
+  [60, 5, 40], [30, 7, 58], [-5, 5, 62], [-35, 3.5, 50], [-60, 5, 30],
+  [-78, 6.5, 0], [-72, 4, -30], [-45, 3, -55], [-20, 3.5, -62],
+];
+
+// ---------------------------------------------------------------------
+// Globale Spielobjekte & Zustand
+// ---------------------------------------------------------------------
+let renderer, scene, camera, clock;
+let cart, rig;                     // Wagen und Kamera-Rig (sitzt im Wagen)
+const controllers = [];
+const projectiles = [];
+const particles = [];
+const zombies = [];
+const track = { curve: null, length: 0, N: CONFIG.trackSamples, frames: [] };
+const hud = { canvas: null, ctx: null, tex: null };
+
+const state = {
+  u: 0,             // Position auf der Strecke (0..1)
+  speed: CONFIG.cartSpeed,
+  score: 0,
+  hits: 0,
+  headshots: 0,
+  lap: 1,
+  time: 0,
+};
+const cartVelocity = new THREE.Vector3();
+
+// Wiederverwendbare Hilfsobjekte (vermeidet Garbage Collection im Loop)
+const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
+const _o = new THREE.Vector3(), _d = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const _m = new THREE.Matrix4();
+const _ab = new THREE.Vector3(), _ap = new THREE.Vector3(), _cl = new THREE.Vector3();
+const WHITE = new THREE.Color(0xffffff);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const tmpFrame = {
+  pos: new THREE.Vector3(), tan: new THREE.Vector3(),
+  right: new THREE.Vector3(), up: new THREE.Vector3(), bank: 0,
+};
+
+// Material-Cache: gleiche Farbe = gleiches Material (spart Draw-Call-Overhead)
+const matCache = new Map();
+function lambert(color, extra = {}) {
+  const key = color + JSON.stringify(extra);
+  if (!matCache.has(key)) matCache.set(key, new THREE.MeshLambertMaterial({ color, flatShading: true, ...extra }));
+  return matCache.get(key);
+}
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+// ---------------------------------------------------------------------
+// 2. Grundsetup
+// ---------------------------------------------------------------------
+init();
+
+function init() {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType('local-floor');
+  renderer.xr.setFoveation(1.0); // spart GPU-Leistung auf der Quest
+  document.body.appendChild(renderer.domElement);
+  document.body.appendChild(VRButton.createButton(renderer));
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x1d1438);       // dämmriger Nachthimmel
+  scene.fog = new THREE.Fog(0x1d1438, 45, 170);
+
+  camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 500);
+  clock = new THREE.Clock();
+
+  // Licht: Mondlicht + Himmelslicht (keine Schatten = gute Performance auf der Quest)
+  scene.add(new THREE.HemisphereLight(0x9aa8ff, 0x22331a, 1.1));
+  const moonLight = new THREE.DirectionalLight(0xd8e4ff, 1.4);
+  moonLight.position.set(-40, 60, -60);
+  scene.add(moonLight);
+
+  createTrack();
+  createEnvironment();
+  createCart();
+  createControllers();
+  spawnZombies();
+  updateHUD();
+  setupDesktopControls();
+
+  // VR-Session startet: Spiel zurücksetzen und Audio aktivieren
+  renderer.xr.addEventListener('sessionstart', () => {
+    ensureAudio();
+    camera.position.set(0, 0, 0);
+    camera.rotation.set(0, 0, 0);
+    resetGame();
+  });
+  // VR-Session endet: Desktop-Kamera wiederherstellen
+  renderer.xr.addEventListener('sessionend', () => {
+    camera.position.set(0, 1.15, 0.1);
+    camera.rotation.set(0, 0, 0);
+  });
+
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  renderer.setAnimationLoop(animate);
+}
+
+function resetGame() {
+  state.u = 0; state.speed = CONFIG.cartSpeed;
+  state.score = 0; state.hits = 0; state.headshots = 0; state.lap = 1;
+  zombies.forEach(resetZombie);
+  updateHUD();
+}
+
+// ---------------------------------------------------------------------
+// 3. createTrack() – Strecke mit Schienen, Schwellen und Stützpfeilern
+// ---------------------------------------------------------------------
+function createTrack() {
+  const curve = new THREE.CatmullRomCurve3(
+    TRACK_POINTS.map(p => new THREE.Vector3(...p)), true, 'centripetal'
+  );
+  const length = curve.getLength();
+  const N = track.N;
+  const frames = [];
+
+  // a) Gleichmässig verteilte Punkte + Fahrtrichtung (nach Bogenlänge)
+  for (let i = 0; i < N; i++) {
+    const u = i / N;
+    frames.push({
+      pos: curve.getPointAt(u),
+      tan: curve.getTangentAt(u).normalize(),
+      right: new THREE.Vector3(),
+      up: new THREE.Vector3(),
+      bank: 0,
+    });
+  }
+
+  // b) Kurvenneigung berechnen: Richtungsänderung vor/nach dem Punkt
+  const step = length / N;
+  const k = Math.max(1, Math.round(5 / step)); // ca. 5 m Vor-/Rückschau
+  let bank = new Float32Array(N);
+  const c = new THREE.Vector3();
+  for (let i = 0; i < N; i++) {
+    c.crossVectors(frames[(i - k + N) % N].tan, frames[(i + k) % N].tan);
+    // c.y > 0 = Linkskurve → nach links neigen
+    bank[i] = THREE.MathUtils.clamp(c.y * CONFIG.bankFactor, -CONFIG.maxBank, CONFIG.maxBank);
+  }
+  // Mehrfach glätten, damit die Neigung ganz sanft ein- und ausläuft
+  for (let pass = 0; pass < 3; pass++) {
+    const out = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      let s = 0;
+      for (let j = -k; j <= k; j++) s += bank[(i + j + N) % N];
+      out[i] = s / (2 * k + 1);
+    }
+    bank = out;
+  }
+
+  // c) Lokales Koordinatensystem pro Punkt (rechts / oben), inkl. Neigung
+  for (let i = 0; i < N; i++) {
+    const f = frames[i];
+    f.bank = bank[i];
+    f.right.crossVectors(f.tan, WORLD_UP).normalize();
+    f.up.crossVectors(f.right, f.tan).normalize();
+    f.right.applyAxisAngle(f.tan, -f.bank);
+    f.up.applyAxisAngle(f.tan, -f.bank);
+  }
+
+  track.curve = curve;
+  track.length = length;
+  track.frames = frames;
+
+  // d) Schienen (TubeGeometry) links und rechts
+  const railMat = new THREE.MeshStandardMaterial({ color: 0xe0501e, metalness: 0.6, roughness: 0.35 });
+  const railStep = 2;
+  for (const side of [-1, 1]) {
+    const pts = [];
+    for (let i = 0; i < N; i += railStep) {
+      const f = frames[i];
+      pts.push(f.pos.clone().addScaledVector(f.right, side * CONFIG.railHalfGauge));
+    }
+    const railCurve = new THREE.CatmullRomCurve3(pts, true);
+    scene.add(new THREE.Mesh(new THREE.TubeGeometry(railCurve, N / railStep, 0.06, 6, true), railMat));
+  }
+
+  // Mittlerer Tragholm unter den Schienen
+  const spinePts = [];
+  for (let i = 0; i < N; i += railStep) {
+    const f = frames[i];
+    spinePts.push(f.pos.clone().addScaledVector(f.up, -0.3));
+  }
+  scene.add(new THREE.Mesh(
+    new THREE.TubeGeometry(new THREE.CatmullRomCurve3(spinePts, true), N / railStep, 0.13, 8, true),
+    lambert(0x5a5f6e)
+  ));
+
+  // e) Schwellen (InstancedMesh = ein Draw-Call für alle)
+  const tieStep = 4;
+  const tieCount = Math.floor(N / tieStep);
+  const ties = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(CONFIG.railHalfGauge * 2 + 0.35, 0.07, 0.22),
+    lambert(0x6b4a2b), tieCount
+  );
+  const back = new THREE.Vector3();
+  for (let j = 0; j < tieCount; j++) {
+    const f = frames[j * tieStep];
+    back.copy(f.tan).negate();
+    _m.makeBasis(f.right, f.up, back);
+    _m.setPosition(_v1.copy(f.pos).addScaledVector(f.up, -0.1));
+    ties.setMatrixAt(j, _m);
+  }
+  scene.add(ties);
+
+  // f) Stützpfeiler bis zum Boden (alle ~7 m)
+  const pillarStep = Math.max(1, Math.round(7 / step));
+  const pillarCount = Math.floor(N / pillarStep);
+  const pillarGeo = new THREE.CylinderGeometry(0.14, 0.22, 1, 8);
+  pillarGeo.translate(0, 0.5, 0); // Ursprung am Fuss
+  const pillars = new THREE.InstancedMesh(pillarGeo, lambert(0x8a8f9c), pillarCount);
+  const footings = new THREE.InstancedMesh(new THREE.BoxGeometry(0.7, 0.25, 0.7), lambert(0x55555a), pillarCount);
+  for (let j = 0; j < pillarCount; j++) {
+    const p = frames[j * pillarStep].pos;
+    const h = p.y - 0.4;
+    _m.compose(_v1.set(p.x, 0, p.z), _q.identity(), _v2.set(1, h, 1));
+    pillars.setMatrixAt(j, _m);
+    _m.compose(_v1.set(p.x, 0.12, p.z), _q.identity(), _v2.set(1, 1, 1));
+    footings.setMatrixAt(j, _m);
+  }
+  scene.add(pillars, footings);
+}
+
+// Interpoliert Position + Ausrichtung an Streckenposition u (0..1)
+function sampleTrack(u, out) {
+  const N = track.N, F = track.frames;
+  const x = (((u % 1) + 1) % 1) * N;
+  const i0 = Math.floor(x) % N, i1 = (i0 + 1) % N, f = x - Math.floor(x);
+  out.pos.lerpVectors(F[i0].pos, F[i1].pos, f);
+  out.tan.lerpVectors(F[i0].tan, F[i1].tan, f).normalize();
+  out.up.lerpVectors(F[i0].up, F[i1].up, f).normalize();
+  out.right.crossVectors(out.tan, out.up).normalize();   // orthonormal halten
+  out.up.crossVectors(out.right, out.tan).normalize();
+  out.bank = F[i0].bank + (F[i1].bank - F[i0].bank) * f;
+  return out;
+}
+
+// Horizontale Distanz eines Punktes zur Strecke (für Platzierung der Deko)
+function distToTrack2D(x, z) {
+  let best = Infinity;
+  for (let i = 0; i < track.N; i += 6) {
+    const p = track.frames[i].pos;
+    const d = (p.x - x) ** 2 + (p.z - z) ** 2;
+    if (d < best) best = d;
+  }
+  return Math.sqrt(best);
+}
+
+// ---------------------------------------------------------------------
+// 4. createEnvironment() – Boden, Mond, Sterne, Bäume, Grabsteine, Kürbisse
+// ---------------------------------------------------------------------
+function createEnvironment() {
+  // Boden
+  const groundGeo = new THREE.PlaneGeometry(600, 600);
+  groundGeo.rotateX(-Math.PI / 2);
+  scene.add(new THREE.Mesh(groundGeo, new THREE.MeshLambertMaterial({ color: 0x2d4a22 })));
+
+  // Mond
+  const moon = new THREE.Mesh(
+    new THREE.SphereGeometry(9, 24, 16),
+    new THREE.MeshBasicMaterial({ color: 0xfff3c4, fog: false })
+  );
+  moon.position.set(-110, 95, -210);
+  scene.add(moon);
+
+  // Sterne
+  const starPos = [];
+  for (let i = 0; i < 700; i++) {
+    const theta = Math.random() * Math.PI * 2;
+    const phi = rand(0.05, 1.4);           // nur über dem Horizont
+    const r = 280;
+    starPos.push(r * Math.cos(theta) * Math.cos(phi), r * Math.sin(phi), r * Math.sin(theta) * Math.cos(phi));
+  }
+  const starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+  scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xffffff, size: 2, sizeAttenuation: false, fog: false })));
+
+  // Hilfsfunktion: zufällige Position mit Mindestabstand zur Strecke
+  function randomSpot(rMin, rMax, minTrackDist, maxTrackDist = Infinity) {
+    for (let tries = 0; tries < 40; tries++) {
+      const a = Math.random() * Math.PI * 2, r = rand(rMin, rMax);
+      const x = Math.cos(a) * r, z = Math.sin(a) * r;
+      const d = distToTrack2D(x, z);
+      if (d > minTrackDist && d < maxTrackDist) return new THREE.Vector3(x, 0, z);
+    }
+    return null;
+  }
+
+  // Tannen (Stamm + Krone als InstancedMesh)
+  const treeCount = 170;
+  const trunkGeo = new THREE.CylinderGeometry(0.2, 0.3, 1.6, 6); trunkGeo.translate(0, 0.8, 0);
+  const crownGeo = new THREE.ConeGeometry(1.8, 5, 7); crownGeo.translate(0, 4, 0);
+  const trunks = new THREE.InstancedMesh(trunkGeo, lambert(0x4a3020), treeCount);
+  const crowns = new THREE.InstancedMesh(crownGeo, lambert(0x1c3a25), treeCount);
+  let t = 0;
+  for (let i = 0; i < treeCount; i++) {
+    const p = randomSpot(10, 190, 9);
+    if (!p) continue;
+    const s = rand(0.7, 1.6);
+    _m.compose(p, _q.setFromAxisAngle(WORLD_UP, Math.random() * 6), _v1.set(s, s, s));
+    trunks.setMatrixAt(t, _m); crowns.setMatrixAt(t, _m); t++;
+  }
+  trunks.count = crowns.count = t;
+  scene.add(trunks, crowns);
+
+  // Grabsteine
+  const stoneGeo = new THREE.BoxGeometry(0.6, 0.9, 0.15); stoneGeo.translate(0, 0.45, 0);
+  const stoneCount = 70;
+  const stones = new THREE.InstancedMesh(stoneGeo, lambert(0x8d8f99), stoneCount);
+  for (let i = 0; i < stoneCount; i++) {
+    const p = randomSpot(5, 110, 4, 22) || new THREE.Vector3(0, -5, 0);
+    const s = rand(0.7, 1.3);
+    _q.setFromEuler(new THREE.Euler(rand(-0.15, 0.15), Math.random() * 6, rand(-0.15, 0.15)));
+    _m.compose(p, _q, _v1.set(s, s, s));
+    stones.setMatrixAt(i, _m);
+  }
+  scene.add(stones);
+
+  // Leuchtende Kürbisse
+  const pumpkinGeo = new THREE.SphereGeometry(0.4, 10, 8); pumpkinGeo.scale(1, 0.75, 1); pumpkinGeo.translate(0, 0.3, 0);
+  const pumpkinCount = 30;
+  const pumpkins = new THREE.InstancedMesh(pumpkinGeo, lambert(0xff7a12, { emissive: 0x7a2a00 }), pumpkinCount);
+  for (let i = 0; i < pumpkinCount; i++) {
+    const p = randomSpot(5, 110, 3, 14) || new THREE.Vector3(0, -5, 0);
+    _m.compose(p, _q.identity(), _v1.setScalar(rand(0.7, 1.4)));
+    pumpkins.setMatrixAt(i, _m);
+  }
+  scene.add(pumpkins);
+}
+
+// ---------------------------------------------------------------------
+// 5. createCart() – Wagen mit Überrollbügel, Kamera-Rig und HUD
+// ---------------------------------------------------------------------
+function createCart() {
+  cart = new THREE.Group();
+  scene.add(cart);
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xc0182b, metalness: 0.4, roughness: 0.45 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xffc21a, metalness: 0.5, roughness: 0.4 });
+  const darkMat = lambert(0x1a1a1f);
+  const seatMat = lambert(0x2b2b44);
+
+  const add = (geo, mat, x, y, z, rx = 0, ry = 0, rz = 0) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z); m.rotation.set(rx, ry, rz);
+    cart.add(m); return m;
+  };
+
+  // Wanne: Boden, Seitenwände, Rückwand
+  add(new THREE.BoxGeometry(1.4, 0.12, 2.3), bodyMat, 0, 0, -0.1);
+  add(new THREE.BoxGeometry(0.1, 0.6, 2.3), bodyMat, -0.7, 0.3, -0.1);
+  add(new THREE.BoxGeometry(0.1, 0.6, 2.3), bodyMat, 0.7, 0.3, -0.1);
+  add(new THREE.BoxGeometry(1.4, 1.0, 0.12), bodyMat, 0, 0.45, 1.0);
+  // Zierleisten
+  add(new THREE.BoxGeometry(0.14, 0.05, 2.3), trimMat, -0.7, 0.62, -0.1);
+  add(new THREE.BoxGeometry(0.14, 0.05, 2.3), trimMat, 0.7, 0.62, -0.1);
+
+  // Sitz
+  add(new THREE.BoxGeometry(1.2, 0.18, 0.6), seatMat, 0, 0.2, 0.3);
+  add(new THREE.BoxGeometry(1.2, 0.8, 0.15), seatMat, 0, 0.6, 0.66, -0.12);
+
+  // Front: Nase, Armaturenbrett, Scheinwerfer
+  add(new THREE.BoxGeometry(1.4, 0.55, 0.7), bodyMat, 0, 0.3, -1.25);
+  add(new THREE.BoxGeometry(1.2, 0.25, 0.3), darkMat, 0, 0.5, -0.85);
+  const lightGeo = new THREE.CylinderGeometry(0.09, 0.09, 0.06, 12); lightGeo.rotateX(Math.PI / 2);
+  const lightMat = new THREE.MeshBasicMaterial({ color: 0xfff2a8 });
+  add(lightGeo, lightMat, -0.45, 0.35, -1.62);
+  add(lightGeo, lightMat, 0.45, 0.35, -1.62);
+
+  // Überrollbügel vorne (fester Bezugspunkt gegen Motion Sickness)
+  const arch = add(new THREE.TorusGeometry(0.55, 0.05, 10, 28, Math.PI), trimMat, 0, 0.5, -0.62);
+  arch.rotation.set(0, 0, 0); // Halbring zeigt nach oben
+  const legGeo = new THREE.CylinderGeometry(0.05, 0.05, 0.45, 10);
+  add(legGeo, trimMat, -0.55, 0.28, -0.62);
+  add(legGeo, trimMat, 0.55, 0.28, -0.62);
+  // Gepolsterter Haltebügel
+  add(new THREE.CylinderGeometry(0.06, 0.06, 1.1, 12), darkMat, 0, 0.55, -0.45, 0, 0, Math.PI / 2);
+
+  // Räder
+  const wheelGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.1, 12); wheelGeo.rotateZ(Math.PI / 2);
+  for (const x of [-0.6, 0.6]) for (const z of [-0.9, 0.7]) add(wheelGeo, darkMat, x, -0.18, z);
+
+  // HUD-Anzeige auf dem Armaturenbrett (Canvas-Textur)
+  hud.canvas = document.createElement('canvas');
+  hud.canvas.width = 512; hud.canvas.height = 256;
+  hud.ctx = hud.canvas.getContext('2d');
+  hud.tex = new THREE.CanvasTexture(hud.canvas);
+  hud.tex.colorSpace = THREE.SRGBColorSpace;
+  const hudMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.5, 0.25),
+    new THREE.MeshBasicMaterial({ map: hud.tex, transparent: true })
+  );
+  hudMesh.position.set(0, 0.76, -0.82);
+  hudMesh.rotation.x = -0.35;
+  cart.add(hudMesh);
+
+  // Kamera-Rig: VR-Kamera und Controller hängen am Wagen
+  rig = new THREE.Group();
+  rig.position.set(0, 0.06, 0);
+  cart.add(rig);
+  rig.add(camera);
+  camera.position.set(0, 1.15, 0.1); // Desktop-Augenhöhe (in VR übernimmt das Headset)
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function updateHUD() {
+  const ctx = hud.ctx;
+  ctx.clearRect(0, 0, 512, 256);
+  roundRect(ctx, 6, 6, 500, 244, 24);
+  ctx.fillStyle = 'rgba(8, 22, 8, 0.82)'; ctx.fill();
+  ctx.lineWidth = 6; ctx.strokeStyle = '#6cff3a'; ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#9dff6a';
+  ctx.font = 'bold 34px sans-serif';
+  ctx.fillText('ZOMBIE COASTER', 256, 52);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 84px sans-serif';
+  ctx.fillText(String(state.score), 256, 145);
+  ctx.fillStyle = '#c8ffb0';
+  ctx.font = '28px sans-serif';
+  ctx.fillText(`Treffer ${state.hits} · Kopf ${state.headshots} · Runde ${state.lap}`, 256, 208);
+  hud.tex.needsUpdate = true;
+
+  document.getElementById('score').textContent =
+    `Punkte: ${state.score} · Treffer: ${state.hits} · Runde: ${state.lap}`;
+}
+
+// ---------------------------------------------------------------------
+// 6. createControllers() – Blaster mit Laser an beiden Controllern
+// ---------------------------------------------------------------------
+function createControllers() {
+  for (let i = 0; i < 2; i++) {
+    const c = renderer.xr.getController(i);
+    c.userData = { firing: false, cooldown: 0, inputSource: null, hand: i === 0 ? 'left' : 'right', blaster: null };
+
+    c.addEventListener('connected', (e) => {
+      c.userData.inputSource = e.data;
+      c.userData.hand = e.data.handedness || c.userData.hand;
+      if (c.userData.blaster) c.remove(c.userData.blaster);
+      const color = c.userData.hand === 'left' ? CONFIG.colorLeft : CONFIG.colorRight;
+      c.userData.blaster = createBlaster(color);
+      c.add(c.userData.blaster);
+    });
+    c.addEventListener('disconnected', () => {
+      if (c.userData.blaster) c.remove(c.userData.blaster);
+      c.userData.blaster = null;
+      c.userData.inputSource = null;
+    });
+
+    // Trigger gedrückt → schiessen
+    c.addEventListener('selectstart', () => {
+      ensureAudio();
+      c.userData.firing = true;
+      fireController(c);
+    });
+    c.addEventListener('selectend', () => { c.userData.firing = false; });
+
+    rig.add(c);           // Controller fahren mit dem Wagen mit
+    controllers.push(c);
+  }
+}
+
+// Baut einen Sci-Fi-Blaster aus Grundformen. -Z = Schussrichtung.
+function createBlaster(color) {
+  const g = new THREE.Group();
+  const metal = new THREE.MeshStandardMaterial({ color: 0x2a2d38, metalness: 0.7, roughness: 0.3 });
+  const glow = new THREE.MeshBasicMaterial({ color });
+  const flashMat = new THREE.MeshBasicMaterial({ color });
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.06, 0.2), metal);
+  body.position.z = -0.02; g.add(body);
+
+  const rail = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.015, 0.14), glow);
+  rail.position.set(0, 0.037, -0.03); g.add(rail);
+
+  for (const x of [-0.026, 0.026]) {
+    const cell = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.03, 0.08), glow);
+    cell.position.set(x, 0, 0.01); g.add(cell);
+  }
+
+  const barrelGeo = new THREE.CylinderGeometry(0.014, 0.018, 0.12, 12); barrelGeo.rotateX(Math.PI / 2);
+  const barrel = new THREE.Mesh(barrelGeo, metal);
+  barrel.position.z = -0.17; g.add(barrel);
+
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.02, 0.006, 8, 16), flashMat);
+  ring.position.z = -0.23; g.add(ring);
+
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.1, 0.045), metal);
+  grip.position.set(0, -0.06, 0.05); grip.rotation.x = -0.35; g.add(grip);
+
+  // Laser-Zielstrahl
+  const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, -0.24), new THREE.Vector3(0, 0, -25)]);
+  const laser = new THREE.Line(laserGeo, new THREE.LineBasicMaterial({
+    color, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
+  }));
+  g.add(laser);
+
+  const muzzle = new THREE.Object3D();
+  muzzle.position.z = -0.25; g.add(muzzle);
+
+  g.userData = { color, baseColor: new THREE.Color(color), flashMat, muzzle, flash: 0 };
+  return g;
+}
+
+// Feuert einen Schuss aus einem Controller ab (inkl. Sound & Vibration)
+function fireController(c) {
+  const d = c.userData;
+  if (!d.blaster || d.cooldown > 0) return;
+  d.cooldown = CONFIG.fireInterval;
+
+  d.blaster.userData.muzzle.getWorldPosition(_o);
+  c.getWorldQuaternion(_q);
+  _d.set(0, 0, -1).applyQuaternion(_q);
+
+  shoot(_o, _d, d.blaster.userData.color, d.hand === 'left' ? -0.5 : 0.5);
+  pulse(d.inputSource, 0.6, 45);
+  d.blaster.userData.flash = 1;
+}
+
+// Kurze Vibration am Controller (Haptic Feedback)
+function pulse(inputSource, intensity, ms) {
+  const act = inputSource?.gamepad?.hapticActuators?.[0];
+  if (!act) return;
+  try {
+    if (act.pulse) act.pulse(intensity, ms);
+    else if (act.playEffect) act.playEffect('dual-rumble', { duration: ms, strongMagnitude: intensity, weakMagnitude: intensity });
+  } catch (e) { /* Vibration nicht unterstützt – kein Problem */ }
+}
+
+function updateControllers(dt) {
+  for (const c of controllers) {
+    const d = c.userData;
+    d.cooldown -= dt;
+    if (CONFIG.autoFire && d.firing) fireController(c);
+    if (d.blaster) {
+      const b = d.blaster.userData;
+      b.flash = Math.max(0, b.flash - dt * 8);
+      b.flashMat.color.copy(b.baseColor).lerp(WHITE, b.flash); // Mündungsblitz
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// 7. spawnZombies() – lustige Low-Poly-Zombies links und rechts der Strecke
+// ---------------------------------------------------------------------
+const SKIN_COLORS = [0x7fc35a, 0x8fd16a, 0x6aa84f, 0x9bc25a, 0x7ab88f];
+const SHIRT_COLORS = [0x3d5a99, 0xa83a3a, 0x7a5c99, 0xc9a227, 0x3f8f7f, 0xd9d9d9];
+const PANTS_COLORS = [0x3b2f2a, 0x2d3a55, 0x4a4a4a, 0x5b4630];
+
+// Gemeinsame Geometrien für alle Zombies
+const ZG = (() => {
+  const leg = new THREE.BoxGeometry(0.18, 0.85, 0.2); leg.translate(0, -0.425, 0);     // Drehpunkt an der Hüfte
+  const arm = new THREE.BoxGeometry(0.14, 0.14, 0.6); arm.translate(0, 0, 0.3);       // Drehpunkt an der Schulter, zeigt nach vorne
+  const head = new THREE.BoxGeometry(0.46, 0.46, 0.46); head.translate(0, 0.25, 0);
+  return {
+    leg, arm, head,
+    shoe: new THREE.BoxGeometry(0.2, 0.1, 0.3),
+    torso: new THREE.BoxGeometry(0.55, 0.65, 0.3),
+    hand: new THREE.BoxGeometry(0.16, 0.12, 0.14),
+    eye: new THREE.BoxGeometry(0.13, 0.13, 0.04),
+    pupil: new THREE.BoxGeometry(0.05, 0.05, 0.03),
+    mouth: new THREE.BoxGeometry(0.26, 0.06, 0.03),
+    tooth: new THREE.BoxGeometry(0.05, 0.05, 0.03),
+    brain: new THREE.BoxGeometry(0.22, 0.1, 0.2),
+    hair: new THREE.BoxGeometry(0.08, 0.12, 0.08),
+  };
+})();
+
+function spawnZombies() {
+  const N = CONFIG.zombieCount;
+  const moundDummy = new THREE.Object3D();
+  const mounds = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.55, 0.85, 0.22, 8), lambert(0x4a3522), N);
+  const graves = new THREE.InstancedMesh(new THREE.BoxGeometry(0.5, 0.7, 0.12).translate(0, 0.35, 0), lambert(0x9a9ca6), N);
+  let placed = 0;
+
+  for (let i = 0; i < N; i++) {
+    const u = (i + 0.3 + Math.random() * 0.4) / N;
+    const f = sampleTrack(u, tmpFrame);
+    const side = Math.random() < 0.5 ? -1 : 1;
+    // horizontale "rechts"-Richtung der Strecke
+    const sideDir = _v1.set(f.right.x, 0, f.right.z).normalize();
+    const offset = rand(CONFIG.zombieSideMin, CONFIG.zombieSideMax);
+    const home = new THREE.Vector3(f.pos.x, 0, f.pos.z).addScaledVector(sideDir, side * offset);
+    // Nicht zu nah an einen anderen Streckenabschnitt setzen
+    if (distToTrack2D(home.x, home.z) < 4) continue;
+
+    const trackPoint = new THREE.Vector3(f.pos.x, 0, f.pos.z);
+    zombies.push(createZombie(home, trackPoint));
+
+    // Erdhügel + Grabstein als Hinweis, wo ein Zombie lauert
+    moundDummy.position.set(home.x, 0.08, home.z);
+    moundDummy.rotation.set(0, Math.random() * 6, 0);
+    moundDummy.updateMatrix();
+    mounds.setMatrixAt(placed, moundDummy.matrix);
+
+    const away = _v2.subVectors(home, trackPoint).normalize();
+    moundDummy.position.set(home.x + away.x * 0.9, 0, home.z + away.z * 0.9);
+    moundDummy.lookAt(trackPoint.x, 0, trackPoint.z);
+    moundDummy.rotation.z += rand(-0.2, 0.2);
+    moundDummy.updateMatrix();
+    graves.setMatrixAt(placed, moundDummy.matrix);
+    placed++;
+  }
+  mounds.count = graves.count = placed;
+  scene.add(mounds, graves);
+}
+
+// Baut einen einzelnen Zombie. Blickrichtung = +Z.
+function createZombie(home, trackPoint) {
+  const group = new THREE.Group();   // Position & Drehung (Richtung)
+  const body = new THREE.Group();    // Animation (Aufploppen, Wackeln, Umfallen)
+  group.add(body);
+
+  const skin = lambert(pick(SKIN_COLORS));
+  const shirt = lambert(pick(SHIRT_COLORS));
+  const pants = lambert(pick(PANTS_COLORS));
+  const dark = lambert(0x141414);
+  const white = lambert(0xf4f4e8);
+
+  // Beine mit Schuhen
+  const legL = new THREE.Mesh(ZG.leg, pants); legL.position.set(-0.13, 0.85, 0);
+  const legR = new THREE.Mesh(ZG.leg, pants); legR.position.set(0.13, 0.85, 0);
+  for (const leg of [legL, legR]) {
+    const shoe = new THREE.Mesh(ZG.shoe, dark); shoe.position.set(0, -0.82, 0.05); leg.add(shoe);
+    body.add(leg);
+  }
+
+  // Oberkörper
+  const torso = new THREE.Mesh(ZG.torso, shirt); torso.position.set(0, 1.2, 0); body.add(torso);
+
+  // Ausgestreckte Arme
+  const armL = new THREE.Group(); armL.position.set(-0.36, 1.42, 0);
+  const armR = new THREE.Group(); armR.position.set(0.36, 1.42, 0);
+  for (const arm of [armL, armR]) {
+    arm.add(new THREE.Mesh(ZG.arm, shirt));
+    const hand = new THREE.Mesh(ZG.hand, skin); hand.position.set(0, 0, 0.64); arm.add(hand);
+    body.add(arm);
+  }
+
+  // Kopf mit schielenden Glubschaugen
+  const head = new THREE.Group(); head.position.set(0, 1.55, 0);
+  head.add(new THREE.Mesh(ZG.head, skin));
+  for (const x of [-0.11, 0.11]) {
+    const eye = new THREE.Mesh(ZG.eye, white);
+    eye.position.set(x, 0.32, 0.235);
+    eye.scale.setScalar(rand(0.75, 1.35));
+    const pupil = new THREE.Mesh(ZG.pupil, dark);
+    pupil.position.set(rand(-0.035, 0.035), rand(-0.035, 0.035), 0.03);
+    eye.add(pupil);
+    head.add(eye);
+  }
+  const mouth = new THREE.Mesh(ZG.mouth, lambert(0x3a0d0d)); mouth.position.set(0, 0.13, 0.235); mouth.rotation.z = rand(-0.2, 0.2); head.add(mouth);
+  const tooth = new THREE.Mesh(ZG.tooth, white); tooth.position.set(rand(-0.08, 0.08), 0.155, 0.245); head.add(tooth);
+  if (Math.random() < 0.5) {
+    const brain = new THREE.Mesh(ZG.brain, lambert(0xff8fb0)); brain.position.set(rand(-0.08, 0.08), 0.52, 0); head.add(brain);
+  } else {
+    for (let h = 0; h < 3; h++) {
+      const tuft = new THREE.Mesh(ZG.hair, dark); tuft.position.set(rand(-0.15, 0.15), 0.53, rand(-0.15, 0.15)); tuft.rotation.z = rand(-0.5, 0.5); head.add(tuft);
+    }
+  }
+  body.add(head);
+
+  group.position.copy(home);
+  group.visible = false;
+  scene.add(group);
+
+  const z = {
+    group, body, head, armL, armR, legL, legR,
+    home: home.clone(), trackPoint,
+    state: 'buried', timer: 0,
+    phase: Math.random() * 10,
+    tilt: rand(-0.25, 0.25),               // schräger Gang
+    speed: CONFIG.zombieWalkSpeed * rand(0.7, 1.3),
+    headVel: new THREE.Vector3(), headshot: false,
+    groanTimer: rand(1, 4),
+  };
+  resetZombie(z);
+  return z;
+}
+
+function resetZombie(z) {
+  z.state = 'buried';
+  z.timer = 0;
+  z.headshot = false;
+  z.group.position.copy(z.home);
+  z.group.visible = false;
+  z.body.position.set(0, -2.3, 0);
+  z.body.rotation.set(0, 0, 0);
+  z.head.position.set(0, 1.55, 0);
+  z.head.rotation.set(0, 0, 0);
+}
+
+// Ease-Out mit Überschwinger → "Plopp!"
+function easeOutBack(x) {
+  const c1 = 1.9, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+}
+
+function updateZombies(dt) {
+  const cp = cart.position;
+  for (const z of zombies) {
+    const g = z.group;
+    const dist = Math.hypot(g.position.x - cp.x, g.position.z - cp.z);
+
+    switch (z.state) {
+      case 'buried':
+        if (dist < CONFIG.zombieTriggerDistance) {
+          z.state = 'rising'; z.timer = 0; g.visible = true;
+          g.lookAt(cp.x, 0, cp.z);
+          spawnParticles(_v1.set(g.position.x, 0.3, g.position.z), 14, [lambert(0x5a4028), lambert(0x3a2a18)], 4, 4);
+          playPop(volumeForDistance(dist));
+        }
+        break;
+
+      case 'rising': {
+        z.timer += dt;
+        const k = Math.min(z.timer / 0.7, 1);
+        z.body.position.y = -2.3 * (1 - easeOutBack(k));
+        // Arme zappeln nach oben
+        z.armL.rotation.x = -0.9 + Math.sin(state.time * 18) * 0.3;
+        z.armR.rotation.x = -0.9 - Math.sin(state.time * 18) * 0.3;
+        g.lookAt(cp.x, 0, cp.z);
+        if (k >= 1) { z.state = 'walking'; playGroan(volumeForDistance(dist)); }
+        break;
+      }
+
+      case 'walking': {
+        z.phase += dt * 5 * (z.speed / CONFIG.zombieWalkSpeed);
+        const p = z.phase;
+        // Zur Strecke schlurfen (bis kurz davor)
+        _v1.subVectors(z.trackPoint, g.position); _v1.y = 0;
+        const toTrack = _v1.length();
+        if (toTrack > CONFIG.zombieStopDistance) g.position.addScaledVector(_v1.normalize(), z.speed * dt);
+        g.lookAt(cp.x, 0, cp.z);
+
+        // Lustiger Schlurfgang
+        z.legL.rotation.x = Math.sin(p) * 0.5;
+        z.legR.rotation.x = -Math.sin(p) * 0.5;
+        z.armL.rotation.x = -0.1 + Math.sin(p * 0.9) * 0.15;
+        z.armR.rotation.x = -0.1 + Math.cos(p * 1.1) * 0.15;
+        z.body.position.y = Math.abs(Math.sin(p)) * 0.06;
+        z.body.rotation.x = 0.15;
+        z.body.rotation.z = z.tilt + Math.sin(p * 0.5) * 0.12;
+        z.head.rotation.z = Math.sin(p * 0.7) * 0.35;
+        z.head.rotation.x = Math.sin(p * 0.4) * 0.15;
+
+        // Gelegentliches Stöhnen
+        z.groanTimer -= dt;
+        if (z.groanTimer < 0) { z.groanTimer = rand(3, 8); playGroan(volumeForDistance(dist)); }
+
+        if (dist > CONFIG.zombieResetDistance) resetZombie(z);
+        break;
+      }
+
+      case 'dying': {
+        z.timer += dt;
+        // Nach hinten umkippen
+        z.body.rotation.x += (-1.45 - z.body.rotation.x) * Math.min(1, dt * 7);
+        z.body.rotation.z *= 0.95;
+        z.armL.rotation.x = z.armR.rotation.x = -1.2;
+        // Bei Kopfschuss fliegt der Kopf davon
+        if (z.headshot) {
+          z.headVel.y -= 9.8 * dt;
+          z.head.position.addScaledVector(z.headVel, dt);
+          z.head.rotation.x += dt * 12; z.head.rotation.y += dt * 7;
+        }
+        if (z.timer > 0.9) z.body.position.y -= dt * 1.5; // im Boden versinken
+        if (z.timer > 2.0) { z.state = 'dead'; g.visible = false; }
+        break;
+      }
+
+      case 'dead':
+        if (dist > CONFIG.zombieResetDistance) resetZombie(z); // nächste Runde wieder da
+        break;
+    }
+  }
+}
+
+function hitZombie(z, headshot, hitPos) {
+  z.state = 'dying'; z.timer = 0; z.headshot = headshot;
+  z.headVel.set(rand(-1.5, 1.5), rand(5, 7), rand(-1.5, 1.5));
+  state.hits++;
+  if (headshot) state.headshots++;
+  state.score += headshot ? CONFIG.pointsHead : CONFIG.pointsBody;
+  spawnParticles(hitPos, headshot ? 26 : 18, [lambert(0x7cff4a), lambert(0x3e9e2a), lambert(0xb8ff7a)], 5, 3);
+  playSplat(headshot);
+  updateHUD();
+}
+
+// ---------------------------------------------------------------------
+// 8. shoot() – leuchtendes Projektil abfeuern
+// ---------------------------------------------------------------------
+const projCoreGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.45, 6).rotateX(Math.PI / 2); // entlang Z
+const projGlowGeo = new THREE.SphereGeometry(0.1, 8, 6).scale(1, 1, 2.6);
+const projMats = new Map();
+function projectileMaterials(color) {
+  if (!projMats.has(color)) {
+    projMats.set(color, {
+      core: new THREE.MeshBasicMaterial({ color: new THREE.Color(color).lerp(WHITE, 0.5) }),
+      glow: new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false }),
+    });
+  }
+  return projMats.get(color);
+}
+
+/**
+ * Feuert ein Projektil ab.
+ * @param {THREE.Vector3} origin    Startpunkt (Weltkoordinaten)
+ * @param {THREE.Vector3} direction Richtung (normalisiert)
+ * @param {number} color            Farbe als Hex
+ * @param {number} pan              Stereo-Position des Sounds (-1 links … 1 rechts)
+ */
+function shoot(origin, direction, color, pan = 0) {
+  const mats = projectileMaterials(color);
+  const mesh = new THREE.Mesh(projCoreGeo, mats.core);
+  mesh.add(new THREE.Mesh(projGlowGeo, mats.glow));
+  mesh.position.copy(origin);
+  mesh.quaternion.setFromUnitVectors(Z_AXIS, direction);
+  scene.add(mesh);
+
+  // Wagengeschwindigkeit addieren, damit Schüsse nicht "zurückbleiben"
+  const vel = direction.clone().multiplyScalar(CONFIG.projectileSpeed).add(cartVelocity);
+  projectiles.push({ mesh, vel, life: CONFIG.projectileLife, prev: origin.clone(), color });
+  playShot(pan);
+}
+
+// Kürzeste Distanz von Punkt p zur Strecke a→b (verhindert, dass schnelle Schüsse "durchtunneln")
+function segPointDist(a, b, p) {
+  _ab.subVectors(b, a);
+  const l2 = _ab.lengthSq();
+  let t = l2 > 0 ? _ap.subVectors(p, a).dot(_ab) / l2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  _cl.copy(a).addScaledVector(_ab, t);
+  return _cl.distanceTo(p);
+}
+
+function updateProjectiles(dt) {
+  for (let i = projectiles.length - 1; i >= 0; i--) {
+    const p = projectiles[i];
+    p.prev.copy(p.mesh.position);
+    p.mesh.position.addScaledVector(p.vel, dt);
+    p.life -= dt;
+
+    let remove = p.life <= 0;
+
+    // Treffer prüfen (Kopf, Oberkörper, Beine als Kugeln)
+    if (!remove) {
+      for (const z of zombies) {
+        if (z.state !== 'walking' && z.state !== 'rising') continue;
+        const base = z.group.position;
+        const by = z.body.position.y;
+        _v1.set(base.x, by + 1.8, base.z);
+        if (segPointDist(p.prev, p.mesh.position, _v1) < 0.34) { hitZombie(z, true, _v1); remove = true; break; }
+        _v2.set(base.x, by + 1.2, base.z);
+        if (segPointDist(p.prev, p.mesh.position, _v2) < 0.42) { hitZombie(z, false, _v2); remove = true; break; }
+        _v3.set(base.x, by + 0.55, base.z);
+        if (segPointDist(p.prev, p.mesh.position, _v3) < 0.32) { hitZombie(z, false, _v3); remove = true; break; }
+      }
+    }
+
+    // Boden getroffen → Funken
+    if (!remove && p.mesh.position.y < 0.05) {
+      spawnParticles(_v1.copy(p.mesh.position).setY(0.1), 6, [projectileMaterials(p.color).core], 3, 2);
+      remove = true;
+    }
+
+    if (remove) {
+      scene.remove(p.mesh);
+      projectiles.splice(i, 1);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Partikel (Zombie-Glibber, Erde, Funken)
+// ---------------------------------------------------------------------
+const particleGeo = new THREE.BoxGeometry(0.09, 0.09, 0.09);
+function spawnParticles(pos, count, materials, speed, upBoost) {
+  if (particles.length > 260) return; // Performance-Schutz
+  for (let i = 0; i < count; i++) {
+    const mesh = new THREE.Mesh(particleGeo, pick(materials));
+    mesh.position.copy(pos);
+    mesh.scale.setScalar(rand(0.6, 1.6));
+    scene.add(mesh);
+    particles.push({
+      mesh,
+      vel: new THREE.Vector3(rand(-1, 1) * speed, rand(0.3, 1) * upBoost, rand(-1, 1) * speed),
+      spin: rand(-10, 10),
+      life: rand(0.6, 1.2),
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    p.vel.y -= 9.8 * dt;
+    p.mesh.position.addScaledVector(p.vel, dt);
+    p.mesh.rotation.x += p.spin * dt; p.mesh.rotation.y += p.spin * dt;
+    if (p.mesh.position.y < 0.04) { p.mesh.position.y = 0.04; p.vel.set(0, 0, 0); }
+    if (p.life < 0.3) p.mesh.scale.multiplyScalar(0.9);
+    if (p.life <= 0) { scene.remove(p.mesh); particles.splice(i, 1); }
+  }
+}
+
+// ---------------------------------------------------------------------
+// 9. updateCart() – Wagen fährt die Strecke ab und neigt sich in Kurven
+// ---------------------------------------------------------------------
+const _back = new THREE.Vector3();
+function updateCart(dt) {
+  const f = sampleTrack(state.u, tmpFrame);
+
+  // Bergab schneller, bergauf langsamer (sanft geglättet)
+  const target = THREE.MathUtils.clamp(
+    CONFIG.cartSpeed - f.tan.y * CONFIG.slopeSpeedFactor, CONFIG.minSpeed, CONFIG.maxSpeed
+  );
+  state.speed += (target - state.speed) * Math.min(1, dt * 1.5);
+
+  state.u += (state.speed * dt) / track.length;
+  if (state.u >= 1) { state.u -= 1; state.lap++; updateHUD(); }
+
+  // Position: etwas über den Schienen, Ausrichtung aus dem Streckenrahmen
+  cart.position.copy(f.pos).addScaledVector(f.up, 0.35);
+  _back.copy(f.tan).negate();
+  _m.makeBasis(f.right, f.up, _back);
+  cart.quaternion.setFromRotationMatrix(_m);
+
+  cartVelocity.copy(f.tan).multiplyScalar(state.speed);
+}
+
+// ---------------------------------------------------------------------
+// Desktop-Steuerung zum Testen ohne Headset
+// ---------------------------------------------------------------------
+function setupDesktopControls() {
+  let dragging = false, moved = 0, lastX = 0, lastY = 0, yaw = 0, pitch = 0;
+  const raycaster = new THREE.Raycaster();
+  const ndc = new THREE.Vector2();
+  const el = renderer.domElement;
+
+  el.addEventListener('pointerdown', (e) => {
+    ensureAudio();
+    dragging = true; moved = 0; lastX = e.clientX; lastY = e.clientY;
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!dragging || renderer.xr.isPresenting) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    moved += Math.abs(dx) + Math.abs(dy);
+    lastX = e.clientX; lastY = e.clientY;
+    yaw -= dx * 0.004;
+    pitch = THREE.MathUtils.clamp(pitch - dy * 0.004, -1.2, 1.2);
+    camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  });
+  el.addEventListener('pointerup', (e) => {
+    dragging = false;
+    if (moved < 6 && !renderer.xr.isPresenting) {
+      ndc.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+      raycaster.setFromCamera(ndc, camera);
+      _o.copy(raycaster.ray.origin).addScaledVector(raycaster.ray.direction, 0.6); _o.y -= 0.1;
+      shoot(_o, raycaster.ray.direction, 0xfff36b, 0);
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || renderer.xr.isPresenting) return;
+    ensureAudio();
+    camera.getWorldPosition(_o);
+    camera.getWorldDirection(_d);
+    _o.addScaledVector(_d, 0.6); _o.y -= 0.1;
+    shoot(_o, _d, 0xfff36b, 0);
+  });
+}
+
+// ---------------------------------------------------------------------
+// Haupt-Loop
+// ---------------------------------------------------------------------
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.05); // grosse Ruckler abfangen
+  state.time += dt;
+
+  updateCart(dt);
+  updateControllers(dt);
+  updateProjectiles(dt);
+  updateZombies(dt);
+  updateParticles(dt);
+
+  renderer.render(scene, camera);
+}
+
+// ---------------------------------------------------------------------
+// 10. Audio – alle Sounds werden live mit der Web Audio API erzeugt
+// ---------------------------------------------------------------------
+let audioCtx = null, masterGain = null, noiseBuffer = null;
+
+// Browser erlauben Audio erst nach einer Nutzeraktion → bei Klick/Trigger aufrufen
+function ensureAudio() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = new AC();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.6;
+    masterGain.connect(audioCtx.destination);
+    // 1 Sekunde weisses Rauschen als Rohmaterial
+    noiseBuffer = audioCtx.createBuffer(1, audioCtx.sampleRate, audioCtx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+document.addEventListener('click', ensureAudio); // fängt auch den "ENTER VR"-Klick
+
+function volumeForDistance(d) { return THREE.MathUtils.clamp(1 - d / 40, 0.05, 1); }
+
+function makeOutput(pan = 0) {
+  if (audioCtx.createStereoPanner) {
+    const p = audioCtx.createStereoPanner();
+    p.pan.value = pan;
+    p.connect(masterGain);
+    return p;
+  }
+  return masterGain;
+}
+
+function noiseBurst(t, duration, filterType, freq, gainValue, out) {
+  const src = audioCtx.createBufferSource();
+  src.buffer = noiseBuffer;
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = filterType; filter.frequency.value = freq;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(gainValue, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + duration);
+  src.connect(filter).connect(g).connect(out);
+  src.start(t, Math.random() * 0.5);
+  src.stop(t + duration + 0.02);
+  return filter;
+}
+
+// "Pew!" – Laserschuss
+function playShot(pan = 0) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const out = makeOutput(pan);
+  const osc = audioCtx.createOscillator();
+  osc.type = 'square';
+  osc.frequency.setValueAtTime(1400 + Math.random() * 200, t);
+  osc.frequency.exponentialRampToValueAtTime(110, t + 0.14);
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.16, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+  osc.connect(g).connect(out);
+  osc.start(t); osc.stop(t + 0.17);
+  noiseBurst(t, 0.05, 'highpass', 2500, 0.15, out);
+}
+
+// "Splatsch!" – Treffer (bei Kopfschuss zusätzlich ein "Boing")
+function playSplat(headshot) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const out = makeOutput(0);
+  const f = noiseBurst(t, 0.3, 'lowpass', 1400, 0.5, out);
+  f.frequency.exponentialRampToValueAtTime(200, t + 0.3);
+  const osc = audioCtx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(300, t);
+  osc.frequency.exponentialRampToValueAtTime(55, t + 0.25);
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.4, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+  osc.connect(g).connect(out);
+  osc.start(t); osc.stop(t + 0.3);
+
+  if (headshot) {
+    const b = audioCtx.createOscillator();
+    b.type = 'triangle';
+    b.frequency.setValueAtTime(250, t + 0.05);
+    b.frequency.exponentialRampToValueAtTime(1100, t + 0.35);
+    const bg = audioCtx.createGain();
+    bg.gain.setValueAtTime(0.0001, t);
+    bg.gain.linearRampToValueAtTime(0.25, t + 0.07);
+    bg.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+    b.connect(bg).connect(out);
+    b.start(t + 0.05); b.stop(t + 0.42);
+  }
+}
+
+// "Plopp" – Zombie bricht aus der Erde
+function playPop(vol = 1) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const out = makeOutput(0);
+  const osc = audioCtx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(220, t);
+  osc.frequency.exponentialRampToValueAtTime(45, t + 0.25);
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.5 * vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+  osc.connect(g).connect(out);
+  osc.start(t); osc.stop(t + 0.32);
+  noiseBurst(t, 0.25, 'lowpass', 700, 0.35 * vol, out);
+}
+
+// "Uuuaaargh" – Zombie-Stöhnen (Sägezahn mit Vibrato und Filter)
+function playGroan(vol = 1) {
+  if (!audioCtx || vol < 0.08) return;
+  const t = audioCtx.currentTime;
+  const dur = rand(0.7, 1.2);
+  const out = makeOutput(rand(-0.6, 0.6));
+  const osc = audioCtx.createOscillator();
+  osc.type = 'sawtooth';
+  const base = rand(75, 120);
+  osc.frequency.setValueAtTime(base * 1.15, t);
+  osc.frequency.linearRampToValueAtTime(base * 0.8, t + dur);
+  const lfo = audioCtx.createOscillator();
+  lfo.frequency.value = rand(4, 7);
+  const lfoGain = audioCtx.createGain();
+  lfoGain.gain.value = 10;
+  lfo.connect(lfoGain).connect(osc.frequency);
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass'; filter.frequency.value = 550; filter.Q.value = 5;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.linearRampToValueAtTime(0.22 * vol, t + 0.15);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  osc.connect(filter).connect(g).connect(out);
+  osc.start(t); lfo.start(t);
+  osc.stop(t + dur + 0.05); lfo.stop(t + dur + 0.05);
+}
+</script>
+</body>
+</html>
